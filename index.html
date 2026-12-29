@@ -39,7 +39,7 @@
     <p class="sub" id="sync-info">Syncing employee list...</p>
     <div id="queue-badge" class="queue-badge hidden">0 offline punches pending sync</div>
     <button class="btn btn-primary" onclick="openScreen('attendance-screen')">👆 Mark Attendance</button>
-    <button class="btn btn-hr" onclick="openHR()">👤 HR Registration</button>
+    <button class="btn btn-hr" id="btn-open-hr" onclick="openHR()">👤 HR Registration</button>
   </div>
 
   <div id="attendance-screen" class="card hidden">
@@ -72,16 +72,24 @@
   </div>
 
   <script>
-    const GOOGLE_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbxiC57fcXN59UmHoMLTn7wZBzmv88tkx3k59kc6xTipv-ZrNhTxvKI8aKYBGaQphmWV3w/exec";
+    const GOOGLE_SCRIPT_URL = "PASTE_YOUR_GOOGLE_WEB_APP_URL_HERE";
     const HR_PIN = "1234";
-    const MANTRA_URL = "https://127.0.0";
-    const COOLDOWN_MS = 2 * 60 * 1000;
+    const MANTRA_URLS = [
+      "https://localhost:8005/mfs100/",
+      "https://127.0.0",
+      "http://127.0.0"
+    ];
+    let activeMantraUrl = MANTRA_URLS[0];
 
     let employees = JSON.parse(localStorage.getItem("employees") || "[]");
     let offlineQueue = JSON.parse(localStorage.getItem("offlineQueue") || "[]");
-    let recentPunches = {};
+    let dailyLog = JSON.parse(localStorage.getItem("dailyLog") || "{}"); // Prevents wrong IN/OUT
     let tempF1 = "", tempF2 = "";
     let isScanning = false;
+
+    function getTodayKey() {
+      return new Date().toLocaleDateString("en-CA"); // YYYY-MM-DD
+    }
 
     function getNextEmpId() {
       let maxNum = 0;
@@ -164,25 +172,36 @@
       else if (pin !== null) alert("Wrong PIN");
     }
 
+    // Automatically finds whichever local Mantra port responds
+    async function callMantra(endpoint, bodyObj) {
+      const urlsToTry = [activeMantraUrl, ...MANTRA_URLS.filter(u => u !== activeMantraUrl)];
+      let lastError = null;
+      for (const baseUrl of urlsToTry) {
+        try {
+          const res = await fetch(baseUrl + endpoint, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(bodyObj)
+          });
+          const data = await res.json();
+          activeMantraUrl = baseUrl;
+          return data;
+        } catch (err) {
+          lastError = err;
+        }
+      }
+      throw lastError || new Error("Mantra service unreachable");
+    }
+
     async function captureUSB() {
-      const res = await fetch(MANTRA_URL + "capture", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ Quality: 65, TimeOut: 10 })
-      });
-      const data = await res.json();
+      const data = await callMantra("capture", { Quality: 65, TimeOut: 10 });
       if (data.ErrorCode !== "0") throw new Error(data.ErrorDescription || "Finger capture failed");
       return data.IsoTemplate;
     }
 
     async function matchSingle(stored, live) {
       if (!stored) return false;
-      const res = await fetch(MANTRA_URL + "match", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ProbTemplate: live, GalleryTemplate: stored, BioType: "ISO" })
-      });
-      const data = await res.json();
+      const data = await callMantra("match", { ProbTemplate: live, GalleryTemplate: stored, BioType: "ISO" });
       return data.Status === true;
     }
 
@@ -192,10 +211,9 @@
         const batch = employees.slice(i, i + BATCH_SIZE);
         const results = await Promise.all(
           batch.map(async emp => {
-            const m1 = await matchSingle(emp.finger1, liveTemplate);
-            if (m1) return emp;
-            const m2 = await matchSingle(emp.finger2, liveTemplate);
-            return m2 ? emp : null;
+            if (await matchSingle(emp.finger1, liveTemplate)) return emp;
+            if (await matchSingle(emp.finger2, liveTemplate)) return emp;
+            return null;
           })
         );
         const found = results.find(r => r !== null);
@@ -277,13 +295,22 @@
           return;
         }
 
-        const now = Date.now();
-        const last = recentPunches[matched.id];
-        if (last && last.type === type && (now - last.time) < COOLDOWN_MS) {
-          status.innerText = `⚠️ ${matched.name} (${matched.id}) already marked ${type} just now!`;
+        // Prevent wrong IN/OUT or duplicate same-day status
+        const today = getTodayKey();
+        if (dailyLog.date !== today) dailyLog = { date: today, records: {} };
+        const lastStatus = dailyLog.records[matched.id];
+
+        if (lastStatus === type) {
+          status.innerText = `⚠️ ${matched.name} (${matched.id}) is already marked ${type} today!`;
           return;
         }
-        recentPunches[matched.id] = { type, time: now };
+        if (type === "OUT" && !lastStatus) {
+          status.innerText = `⚠️ ${matched.name} (${matched.id}) has not marked IN today!`;
+          return;
+        }
+
+        dailyLog.records[matched.id] = type;
+        localStorage.setItem("dailyLog", JSON.stringify(dailyLog));
 
         status.innerText = "";
         const popup = document.getElementById("popup");
