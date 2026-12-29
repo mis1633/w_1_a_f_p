@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Company Attendance</title>
+  <link rel="manifest" href="manifest.json" />
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, sans-serif; }
+    body { margin: 0; background: #f1f5f9; display: flex; justify-content: center; align-items: center; min-height: 100vh; padding: 12px; }
+    .card { background: #fff; width: 100%; max-width: 420px; padding: 26px 20px; border-radius: 18px; box-shadow: 0 10px 25px rgba(0,0,0,0.08); text-align: center; }
+    h1 { margin: 0 0 6px; font-size: 24px; color: #0f172a; }
+    p.sub { margin: 0 0 18px; color: #64748b; font-size: 14px; }
+    .btn { width: 100%; padding: 16px; margin: 8px 0; border: none; border-radius: 12px; font-size: 17px; font-weight: 700; cursor: pointer; }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-primary { background: #2563eb; color: #fff; }
+    .btn-hr { background: #0f172a; color: #fff; }
+    .btn-in { background: #16a34a; color: #fff; font-size: 20px; padding: 22px; }
+    .btn-out { background: #dc2626; color: #fff; font-size: 20px; padding: 22px; }
+    .btn-finger { background: #f8fafc; color: #0f172a; border: 2px solid #cbd5e1; font-size: 15px; padding: 14px; }
+    .btn-finger.done { background: #dcfce7; border-color: #16a34a; color: #166534; }
+    .btn-back { background: #e2e8f0; color: #334155; font-size: 15px; padding: 12px; margin-top: 12px; }
+    input { width: 100%; padding: 13px; margin: 6px 0; border: 1.5px solid #cbd5e1; border-radius: 10px; font-size: 16px; }
+    .id-badge { background: #eff6ff; color: #1d4ed8; font-weight: 800; font-size: 18px; padding: 10px; border-radius: 10px; margin-bottom: 10px; border: 1px solid #bfdbfe; }
+    .row { display: flex; gap: 8px; }
+    .hidden { display: none !important; }
+    #att-status, #hr-status { margin-top: 12px; font-size: 14px; color: #334155; font-weight: 600; min-height: 22px; }
+    .queue-badge { font-size: 12px; color: #b45309; background: #fef3c7; padding: 4px 10px; border-radius: 99px; display: inline-block; margin-bottom: 10px; }
+
+    #popup { position: fixed; inset: 0; display: flex; flex-direction: column; justify-content: center; align-items: center; color: #fff; z-index: 999; padding: 24px; text-align: center; }
+    #popup h2 { font-size: 38px; margin: 0 0 12px; }
+    #popup p { font-size: 22px; margin: 0; opacity: 0.95; }
+  </style>
+</head>
+<body>
+
+  <div id="home-screen" class="card">
+    <h1>Company Attendance</h1>
+    <p class="sub" id="sync-info">Syncing employee list...</p>
+    <div id="queue-badge" class="queue-badge hidden">0 offline punches pending sync</div>
+    <button class="btn btn-primary" onclick="openScreen('attendance-screen')">👆 Mark Attendance</button>
+    <button class="btn btn-hr" onclick="openHR()">👤 HR Registration</button>
+  </div>
+
+  <div id="attendance-screen" class="card hidden">
+    <h1>Mark Attendance</h1>
+    <p class="sub">Tap IN or OUT, then place finger on scanner</p>
+    <button class="btn btn-in" id="btn-in" onclick="scanUSB('IN')">✅ IN (Clock In)</button>
+    <button class="btn btn-out" id="btn-out" onclick="scanUSB('OUT')">🚪 OUT (Clock Out)</button>
+    <p id="att-status"></p>
+    <button class="btn btn-back" onclick="openScreen('home-screen')">← Back to Home</button>
+  </div>
+
+  <div id="hr-screen" class="card hidden">
+    <h1>New Employee Registration</h1>
+    <p class="sub">Capture 2 fingers so scans never fail</p>
+    <div class="id-badge" id="auto-emp-id">Auto ID: EMP001</div>
+    <input type="text" id="new-name" placeholder="Enter Full Name (e.g. Ram)" />
+    <input type="tel" id="new-mobile" maxlength="10" placeholder="Enter 10-Digit Mobile Number" />
+    <div class="row">
+      <button class="btn btn-finger" id="btn-f1" onclick="captureRegFinger(1)">👆 Scan Finger 1</button>
+      <button class="btn btn-finger" id="btn-f2" onclick="captureRegFinger(2)">👆 Scan Finger 2</button>
+    </div>
+    <button class="btn btn-primary" id="btn-save-emp" onclick="saveEmployee()">💾 Save Employee</button>
+    <p id="hr-status"></p>
+    <button class="btn btn-back" onclick="openScreen('home-screen')">← Back to Home</button>
+  </div>
+
+  <div id="popup" class="hidden">
+    <h2 id="popup-title">Ram, you are IN!</h2>
+    <p id="popup-id">Employee ID: EMP001</p>
+  </div>
+
+  <script>
+    const GOOGLE_SCRIPT_URL = "PASTE_YOUR_GOOGLE_WEB_APP_URL_HERE";
+    const HR_PIN = "1234";
+    const MANTRA_URL = "https://127.0.0";
+    const COOLDOWN_MS = 2 * 60 * 1000;
+
+    let employees = JSON.parse(localStorage.getItem("employees") || "[]");
+    let offlineQueue = JSON.parse(localStorage.getItem("offlineQueue") || "[]");
+    let recentPunches = {};
+    let tempF1 = "", tempF2 = "";
+    let isScanning = false;
+
+    function getNextEmpId() {
+      let maxNum = 0;
+      employees.forEach(emp => {
+        const num = parseInt(String(emp.id).replace(/\D/g, ""), 10);
+        if (!isNaN(num) && num > maxNum) maxNum = num;
+      });
+      return "EMP" + String(maxNum + 1).padStart(3, "0");
+    }
+
+    function updateNextIdBadge() {
+      document.getElementById("auto-emp-id").innerText = "Auto ID: " + getNextEmpId();
+    }
+
+    function updateQueueBadge() {
+      const badge = document.getElementById("queue-badge");
+      if (offlineQueue.length > 0) {
+        badge.innerText = `⏳ ${offlineQueue.length} offline punch(es) waiting to sync`;
+        badge.classList.remove("hidden");
+      } else {
+        badge.classList.add("hidden");
+      }
+    }
+
+    async function flushQueue() {
+      if (offlineQueue.length === 0) return;
+      const pending = [...offlineQueue];
+      offlineQueue = [];
+      localStorage.setItem("offlineQueue", "[]");
+      updateQueueBadge();
+
+      for (const item of pending) {
+        try {
+          await fetch(GOOGLE_SCRIPT_URL, {
+            method: "POST",
+            mode: "no-cors",
+            body: JSON.stringify(item)
+          });
+        } catch (e) {
+          offlineQueue.push(item);
+        }
+      }
+      localStorage.setItem("offlineQueue", JSON.stringify(offlineQueue));
+      updateQueueBadge();
+    }
+
+    async function syncEmployees() {
+      updateQueueBadge();
+      document.getElementById("sync-info").innerText = `Loaded ${employees.length} employees (Syncing...)`;
+      try {
+        await flushQueue();
+        const res = await fetch(GOOGLE_SCRIPT_URL);
+        employees = await res.json();
+        localStorage.setItem("employees", JSON.stringify(employees));
+        document.getElementById("sync-info").innerText = `Ready • ${employees.length} Employees Registered`;
+      } catch (e) {
+        document.getElementById("sync-info").innerText = `Offline Mode • ${employees.length} Employees Ready`;
+      }
+      updateNextIdBadge();
+    }
+
+    function openScreen(id) {
+      ["home-screen", "attendance-screen", "hr-screen"].forEach(s => document.getElementById(s).classList.add("hidden"));
+      document.getElementById(id).classList.remove("hidden");
+      document.getElementById("att-status").innerText = "";
+      document.getElementById("hr-status").innerText = "";
+      if (id === "hr-screen") {
+        tempF1 = ""; tempF2 = "";
+        document.getElementById("btn-f1").classList.remove("done");
+        document.getElementById("btn-f2").classList.remove("done");
+        document.getElementById("btn-f1").innerText = "👆 Scan Finger 1";
+        document.getElementById("btn-f2").innerText = "👆 Scan Finger 2";
+        updateNextIdBadge();
+      }
+    }
+
+    function openHR() {
+      const pin = prompt("Enter HR PIN:");
+      if (pin === HR_PIN) openScreen("hr-screen");
+      else if (pin !== null) alert("Wrong PIN");
+    }
+
+    async function captureUSB() {
+      const res = await fetch(MANTRA_URL + "capture", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ Quality: 65, TimeOut: 10 })
+      });
+      const data = await res.json();
+      if (data.ErrorCode !== "0") throw new Error(data.ErrorDescription || "Finger capture failed");
+      return data.IsoTemplate;
+    }
+
+    async function matchSingle(stored, live) {
+      if (!stored) return false;
+      const res = await fetch(MANTRA_URL + "match", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ProbTemplate: live, GalleryTemplate: stored, BioType: "ISO" })
+      });
+      const data = await res.json();
+      return data.Status === true;
+    }
+
+    async function findMatchingEmployee(liveTemplate) {
+      const BATCH_SIZE = 10;
+      for (let i = 0; i < employees.length; i += BATCH_SIZE) {
+        const batch = employees.slice(i, i + BATCH_SIZE);
+        const results = await Promise.all(
+          batch.map(async emp => {
+            const m1 = await matchSingle(emp.finger1, liveTemplate);
+            if (m1) return emp;
+            const m2 = await matchSingle(emp.finger2, liveTemplate);
+            return m2 ? emp : null;
+          })
+        );
+        const found = results.find(r => r !== null);
+        if (found) return found;
+      }
+      return null;
+    }
+
+    async function captureRegFinger(num) {
+      const status = document.getElementById("hr-status");
+      status.innerText = `Place Finger ${num} on USB scanner...`;
+      try {
+        const tpl = await captureUSB();
+        if (num === 1) {
+          tempF1 = tpl;
+          document.getElementById("btn-f1").classList.add("done");
+          document.getElementById("btn-f1").innerText = "✅ Finger 1 Saved";
+        } else {
+          tempF2 = tpl;
+          document.getElementById("btn-f2").classList.add("done");
+          document.getElementById("btn-f2").innerText = "✅ Finger 2 Saved";
+        }
+        status.innerText = `Finger ${num} captured cleanly!`;
+      } catch (err) {
+        status.innerText = "❌ Scanner Error: " + err.message;
+      }
+    }
+
+    async function saveEmployee() {
+      const name = document.getElementById("new-name").value.trim();
+      const mobile = document.getElementById("new-mobile").value.trim();
+      const status = document.getElementById("hr-status");
+
+      if (!name) return alert("Please enter Employee Name");
+      if (!/^\d{10}$/.test(mobile)) return alert("Please enter a valid 10-digit Mobile Number");
+      if (!tempF1) return alert("Please capture at least Finger 1");
+
+      const duplicate = employees.find(e => e.mobile === mobile);
+      if (duplicate) return alert(`This mobile number is already registered to ${duplicate.name} (${duplicate.id})`);
+
+      const empId = getNextEmpId();
+      const payload = { action: "register", empId, name, mobile, finger1: tempF1, finger2: tempF2 };
+
+      employees.push({ id: empId, name, mobile, finger1: tempF1, finger2: tempF2 });
+      localStorage.setItem("employees", JSON.stringify(employees));
+
+      offlineQueue.push(payload);
+      localStorage.setItem("offlineQueue", JSON.stringify(offlineQueue));
+      flushQueue();
+
+      document.getElementById("new-name").value = "";
+      document.getElementById("new-mobile").value = "";
+      tempF1 = ""; tempF2 = "";
+      document.getElementById("btn-f1").classList.remove("done");
+      document.getElementById("btn-f2").classList.remove("done");
+      document.getElementById("btn-f1").innerText = "👆 Scan Finger 1";
+      document.getElementById("btn-f2").innerText = "👆 Scan Finger 2";
+      updateNextIdBadge();
+      status.innerText = `✅ Registered ${name} (${empId})!`;
+    }
+
+    async function scanUSB(type) {
+      if (isScanning) return;
+      if (employees.length === 0) return alert("No employees registered yet.");
+
+      const status = document.getElementById("att-status");
+      isScanning = true;
+      document.getElementById("btn-in").disabled = true;
+      document.getElementById("btn-out").disabled = true;
+      status.innerText = "Place finger on USB scanner...";
+
+      try {
+        const liveTemplate = await captureUSB();
+        status.innerText = "Verifying...";
+        const matched = await findMatchingEmployee(liveTemplate);
+
+        if (!matched) {
+          status.innerText = "❌ Fingerprint not recognized. Wipe finger & try again.";
+          return;
+        }
+
+        const now = Date.now();
+        const last = recentPunches[matched.id];
+        if (last && last.type === type && (now - last.time) < COOLDOWN_MS) {
+          status.innerText = `⚠️ ${matched.name} (${matched.id}) already marked ${type} just now!`;
+          return;
+        }
+        recentPunches[matched.id] = { type, time: now };
+
+        status.innerText = "";
+        const popup = document.getElementById("popup");
+        document.getElementById("popup-title").innerText = `${matched.name}, you are ${type}!`;
+        document.getElementById("popup-id").innerText = `Employee ID: ${matched.id}`;
+        popup.style.backgroundColor = type === "IN" ? "#16a34a" : "#dc2626";
+        popup.classList.remove("hidden");
+
+        window.speechSynthesis.speak(new SpeechSynthesisUtterance(`${matched.name}, you are ${type}`));
+        setTimeout(() => popup.classList.add("hidden"), 2500);
+
+        const payload = { action: "attendance", empId: matched.id, name: matched.name, status: type };
+        offlineQueue.push(payload);
+        localStorage.setItem("offlineQueue", JSON.stringify(offlineQueue));
+        flushQueue();
+      } catch (err) {
+        status.innerText = "❌ USB Scanner Error: Check OTG cable & Mantra app.";
+      } finally {
+        isScanning = false;
+        document.getElementById("btn-in").disabled = false;
+        document.getElementById("btn-out").disabled = false;
+      }
+    }
+
+    window.addEventListener("online", flushQueue);
+    if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");
+    syncEmployees();
+  </script>
+</body>
+</html>
